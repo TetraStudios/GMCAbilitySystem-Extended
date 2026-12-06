@@ -1117,6 +1117,13 @@ private:
 	
 	FGMASBoundQueueV2 BoundQueueV2 = {};
 
+	// Re-send of unconfirmed client activations, so a lost move does not lose a press (VEH-I-46,
+	// Documentation/Plans/2026-12-06-GMAS-Resend-Unconfirmed-Client-Activation.md).
+	void UpdateActivationResend();
+	void ClassifyUnconfirmedActivations(bool bIsCombinedClientMove);
+	void NoteActivationAttempt(int SourceOperationID, int AbilityID);
+	void ServerProcessClientMoveOperations(const FGMC_PawnState& OutputState, bool bFromMovementTick);
+
 	// Local buffer for PredictedQueued operations called outside of a movement tick.
 	// Both client and server maintain this independently — no replication needed.
 	TArray<FInstancedStruct> PendingPredictedOperations;

@@ -76,6 +76,41 @@ void FGMASBoundQueueV2::BindToGMC(UGMC_MovementUtilityCmp* MovementComponent)
 	GMCMovementComponent = MovementComponent;
 }
 
+void FGMASBoundQueueV2::BindResendSlot(UGMC_MovementUtilityCmp* MovementComponent)
+{
+	ResendOperationData = FInstancedStruct::Make<FGMASBoundQueueV2OperationBaseData>();
+	BI_ResendOperationData = MovementComponent->BindInstancedStruct(
+		ResendOperationData,
+		EGMC_PredictionMode::ClientAuth_InputOutput,
+		EGMC_CombineMode::AlwaysCombineOverwrite,
+		EGMC_SimulationMode::None,
+		EGMC_InterpolationFunction::TargetValue,
+		TEXT("GMAS.BoundQueueV2.ResendOperationData"));
+}
+
+FGMASSeenClientActivation* FGMASBoundQueueV2::ShouldProcessClientActivation(TArray<FGMASSeenClientActivation>& Seen,
+	const UObject* Owner, const int32 OperationID, const double MoveTime, const bool bViaResend, bool& bOutFirstSight)
+{
+	bOutFirstSight = false;
+	int32 Stale = 0;
+	while (Stale < Seen.Num() && Seen[Stale].MoveTime < MoveTime - SeenWindowSeconds) ++Stale;
+	if (Stale > 0) Seen.RemoveAt(0, Stale, EAllowShrinking::No);
+	for (FGMASSeenClientActivation& Entry : Seen)
+	{
+		if (Entry.OperationID == OperationID && Entry.Owner.Get() == Owner)
+		{
+			return Entry.MoveTime == MoveTime ? &Entry : nullptr;   // same move: sub-steps and the prediction->ancillary hand-off
+		}
+	}
+	bOutFirstSight = true;
+	FGMASSeenClientActivation& Added = Seen.AddDefaulted_GetRef();
+	Added.OperationID = OperationID;
+	Added.Owner = Owner;
+	Added.MoveTime = MoveTime;
+	Added.bViaResend = bViaResend;
+	return &Added;
+}
+
 bool FGMASBoundQueueV2::WouldDrainClientQueueLocally(const bool bIsClientNetMode, const bool bIsStandaloneNetMode,
 	const bool bIsLocallyControlledListenServerPawn, const bool bIsLocallyControlledDedicatedServerPawn)
 {
@@ -139,6 +174,14 @@ void FGMASBoundQueueV2::GenPreLocalMoveExecution()
 			OperationData = OperationPayloads.Contains(OperationIDToProcess)
 				? OperationPayloads[OperationIDToProcess]
 				: FInstancedStruct::Make<FGMASBoundQueueV2OperationBaseData>();
+			// A remote client remembers a standard activation until the server confirms it (re-send, VEH-I-46).
+			if (OperationIDToProcess < 0 && GMCMovementComponent->GetNetMode() == NM_Client
+				&& CurrentOperationIsOfType(FGMASBoundQueueV2AbilityActivationOperation::StaticStruct()))
+			{
+				FGMASUnconfirmedActivation& Entry = UnconfirmedActivations.AddDefaulted_GetRef();
+				Entry.OperationID = OperationIDToProcess;
+				Entry.Payload = OperationData;
+			}
 			return;
 		}
 

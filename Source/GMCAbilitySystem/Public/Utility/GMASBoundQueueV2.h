@@ -24,6 +24,28 @@ struct FOperationDataCacheExpiration
 	int64 ModeAddedAt = -1;
 };
 
+/** A client activation awaiting its server confirmation (VEH-I-46 re-send). */
+struct FGMASUnconfirmedActivation
+{
+	int32 OperationID = 0;
+	FInstancedStruct Payload;
+	int32 AbilityID = 0;          // the local instance this op began; 0 = did not begin here
+	double OriginMoveTime = 0.;   // ActionTimer of the move that carried the original
+	float Timeout = 2.f;          // that ability's ServerConfirmTimeout
+	bool bClassified = false;     // decided at the end of the origin move's own live ticks
+	bool bOneShot = false;        // began and ended inside its origin move
+};
+
+/** Where a client activation op first reached the server (VEH-I-46). */
+struct FGMASSeenClientActivation
+{
+	int32 OperationID = 0;
+	TWeakObjectPtr<const UObject> Owner;   // the controller whose client minted the op: each client numbers its own ops
+	double MoveTime = 0.;
+	bool bViaResend = false;   // the first arrival was a copy
+	bool bDecided = false;     // the server has run its activation attempt (counted once)
+};
+
 USTRUCT()
 struct  FGMASBoundQueueV2
 {
@@ -106,7 +128,40 @@ public:
 	// GMC moves will access the caches instead of storing it all in moves
 	int BI_OperationData;
 	FInstancedStruct OperationData;
+
+	// A copy of an unconfirmed client ability activation, re-sent on the moves after the one that carried it, so a
+	// lost move does not lose the press. AlwaysCombineOverwrite: never changes move combining. Only the server reads it.
+	// Bound last (BindResendSlot) so no other GMAS bind index moves.
+	int BI_ResendOperationData = -1;
+	FInstancedStruct ResendOperationData;
 	//// End GMC Bound
+
+	void BindResendSlot(UGMC_MovementUtilityCmp* MovementComponent);
+
+	// Client (NM_Client) only: activations sent in OperationData whose server confirmation is still owed.
+	// Transport bookkeeping, written outside replay only; nothing in the simulation reads it.
+	TArray<FGMASUnconfirmedActivation> UnconfirmedActivations;
+	uint32 ResendCursor = 0;
+
+	// A client re-sends a copy for at most this long after its original's move (move time), so the server needs to remember
+	// an op's first arrival only a little longer. Pruned by move time, not by count: a flood of refused presses (a fresh op
+	// every move at 300 FPS) cannot push out a record whose copies are still coming. Not a floor on op IDs: a vehicle's
+	// ability system numbers each new driver's ops from -1 again.
+	static constexpr double ResendWindowSeconds = 2.0;
+	static constexpr double SeenWindowSeconds = 3.0;
+	// Server only: the move each standard client activation op first arrived on. An op is decided once, on that move.
+	// Keyed by (controller, op ID): a new driver's client numbers its ops from -1 again, and the same player's late copy
+	// after a seat swap or re-possess still matches its own record.
+	TArray<FGMASSeenClientActivation> SeenClientActivations;
+	int32 ResentActivationsAccepted = 0;   // first arrival came from the resend slot
+	int32 ResentActivationsRefused = 0;    // and the server then did not begin it
+	int32 DuplicateActivationsDropped = 0; // reads of a copy, or of a re-presented op, on a later move
+
+	// The record of standard activation op OperationID if this server should process it on the move at MoveTime: unseen
+	// (recorded now, bOutFirstSight) or first seen on this same move. Null: drop it. Records older than SeenWindowSeconds
+	// before MoveTime are pruned first (Seen is in arrival order). Pure over Seen, so it can be truth-tabled.
+	static FGMASSeenClientActivation* ShouldProcessClientActivation(TArray<FGMASSeenClientActivation>& Seen, const UObject* Owner,
+		int32 OperationID, double MoveTime, bool bViaResend, bool& bOutFirstSight);
 
 	void CacheOperationPayload(const int OperationID, const FInstancedStruct& Payload);
 	

@@ -682,6 +682,7 @@ bool UGMCAbility::PreBeginAbility()
 
 void UGMCAbility::BeginAbility()
 {
+	bBegan = true;
 
 
 	OwnerAbilityComponent->OnAbilityActivated.Broadcast(this, AbilityTag);

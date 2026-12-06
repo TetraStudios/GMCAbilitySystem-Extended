@@ -337,6 +337,10 @@ public:
 	// Returns true if the server has confirmed this ability activation.
 	bool IsServerConfirmed() const { return bServerConfirmed; }
 
+	// True once PreBeginAbility let it through to BeginAbility (false for an activation cancelled in PreBegin).
+	bool HasBegun() const { return bBegan; }
+	float GetServerConfirmTimeout() const { return ServerConfirmTimeout; }
+
 protected:
 
 	// How long to wait for server to confirm ability before cancelling on client
@@ -351,6 +355,8 @@ private:
 	int TaskIDCounter = -1;
 
 	bool bServerConfirmed = false;
+
+	bool bBegan = false;
 
 	bool bEndPending = false;
 

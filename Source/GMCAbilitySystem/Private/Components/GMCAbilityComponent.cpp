@@ -223,6 +223,8 @@ void UGMC_AbilitySystemComponent::BindReplicationData()
 		EGMC_SimulationMode::Periodic_Output,
 		EGMC_InterpolationFunction::TargetValue,
 		TEXT("GMAS.ActiveEffectIDs"));
+
+	BoundQueueV2.BindResendSlot(GMCMovementComponent);   // last: no other GMAS bind index moves
 }
 
 void UGMC_AbilitySystemComponent::BoundActiveEffectIDs_Add(int EffectID)
@@ -288,8 +290,7 @@ void UGMC_AbilitySystemComponent::GenAncillaryTick(float DeltaTime, bool bIsComb
 			// out-of-bounds. No bound payload yet means there is no operation to process — skip.
 			if (OutputState.InstancedStruct.Num() > BoundQueueV2.BI_OperationData)
 			{
-				const FInstancedStruct ClientPayloadOperationData = GMCMovementComponent->GetBoundInstancedStruct(BoundQueueV2.BI_OperationData, OutputState);
-				ServerProcessOperation(ClientPayloadOperationData, false);
+				ServerProcessClientMoveOperations(OutputState, false);
 			}
 		}
 		// [EXPERIMENTAL] Removed second GenPreLocalMoveExecution() call here:
@@ -373,6 +374,8 @@ void UGMC_AbilitySystemComponent::GenAncillaryTick(float DeltaTime, bool bIsComb
 		bReplayObservedThisFrame = false;
 		ProcessReplayBurstDiagnostic();
 	}
+
+	ClassifyUnconfirmedActivations(bIsCombinedClientMove);
 
 	bInAncillaryTick = false;
 }
@@ -646,6 +649,7 @@ bool UGMC_AbilitySystemComponent::TryActivateAbilitiesByInputTag(const FGameplay
 	if (GrantedAbilities.Num() == 0)
 	{
 		UE_LOG(LogGMCAbilitySystem, Error, TEXT("No Abilities Granted for InputTag: %s"), *InputTag.ToString());
+		NoteActivationAttempt(SourceOperationID, 0);
 		return false;
 	}
 	bool bFirstAbilityActivatesDuringMovementTick = GrantedAbilities[0]->GetDefaultObject<UGMCAbility>()->bActivateOnMovementTick;
@@ -685,10 +689,12 @@ bool UGMC_AbilitySystemComponent::TryActivateAbilitiesByInputTag(const FGameplay
 			: 0;
 		if (TryActivateAbility(GrantedAbilities[ActivationIndex], InputAction, InputTag, false, ForcedAbilityID))
 		{
+			NoteActivationAttempt(SourceOperationID, ForcedAbilityID);
 			return true;
 		}
 	}
 
+	NoteActivationAttempt(SourceOperationID, 0);
 	return false;
 }
 
@@ -780,7 +786,8 @@ bool UGMC_AbilitySystemComponent::TryActivateAbility(const TSubclassOf<UGMCAbili
 	// the predicted ability runs indefinitely on the client.
 	// Skip the confirm RPC when the activation came from the client-auth path
 	// (the client never expects confirmation for trust-based activations).
-	if (HasAuthority() && Ability->AbilityState != EAbilityState::Ended && !bSkipActivationTagsCheck)
+	// A one-shot that began and ended inside BeginAbility is confirmed too, so its client stops re-sending it (VEH-I-46).
+	if (HasAuthority() && (Ability->AbilityState != EAbilityState::Ended || Ability->HasBegun()) && !bSkipActivationTagsCheck)
 	{
 		RPCConfirmAbilityActivation(AbilityID);
 	}
@@ -1316,7 +1323,7 @@ void UGMC_AbilitySystemComponent::GenPredictionTick(float DeltaTime)
 					*ExtraIds);
 			}
 
-			ServerProcessOperation(ClientPayloadOperationData, true);
+			ServerProcessClientMoveOperations(OutputState, true);
 		}
 	}
 	else
@@ -1456,6 +1463,7 @@ void UGMC_AbilitySystemComponent::PreLocalMoveExecution()
 		QueuedTaskData.RemoveAt(0);
 	}
 	BoundQueueV2.GenPreLocalMoveExecution();
+	UpdateActivationResend();
 }
 
 void UGMC_AbilitySystemComponent::RPCOnServerOperationAdded_Implementation(const int OperationID, const FInstancedStruct Operation)
@@ -1985,6 +1993,7 @@ void UGMC_AbilitySystemComponent::RPCClientEndAbility_Implementation(int Ability
 
 void UGMC_AbilitySystemComponent::RPCConfirmAbilityActivation_Implementation(int AbilityID)
 {
+	BoundQueueV2.UnconfirmedActivations.RemoveAll([AbilityID](const FGMASUnconfirmedActivation& Entry) { return Entry.AbilityID != 0 && Entry.AbilityID == AbilityID; });
 	if (ActiveAbilities.Contains(AbilityID))
 	{
 		ActiveAbilities[AbilityID]->ServerConfirm();
@@ -1992,6 +2001,142 @@ void UGMC_AbilitySystemComponent::RPCConfirmAbilityActivation_Implementation(int
 	}
 }
 
+
+// Re-send of unconfirmed client activations (VEH-I-46, Documentation/Plans/2026-12-06-GMAS-Resend-Unconfirmed-Client-Activation.md).
+// The client lists every standard activation it sends (GMASBoundQueueV2.cpp, single-op path) and copies one per move
+// into ResendOperationData until the server confirms it; the server decides each op once, on the move it first arrives.
+
+void UGMC_AbilitySystemComponent::NoteActivationAttempt(const int SourceOperationID, const int AbilityID)
+{
+	if (SourceOperationID >= 0) return;   // only client-made standard activations carry a negative source op
+	UGMCAbility* const* Instance = AbilityID != 0 ? ActiveAbilities.Find(AbilityID) : nullptr;
+	const bool bBegan = Instance && *Instance && ((*Instance)->HasBegun() || (*Instance)->AbilityState != EAbilityState::Ended);
+	if (HasAuthority())
+	{
+		// Counted once per op, at its first attempt past the tick gate; later sub-steps re-run the same op.
+		const APawn* Pawn = GMCMovementComponent ? GMCMovementComponent->GetPawnOwner() : nullptr;
+		const UObject* Controller = Pawn ? Pawn->GetController() : nullptr;
+		for (FGMASSeenClientActivation& Seen : BoundQueueV2.SeenClientActivations)
+		{
+			if (Seen.OperationID != SourceOperationID || Seen.Owner.Get() != Controller || Seen.bDecided) continue;
+			Seen.bDecided = true;
+			if (Seen.bViaResend && !bBegan) ++BoundQueueV2.ResentActivationsRefused;
+		}
+		return;
+	}
+	if (!bBegan || IsReplayingForGMASLogic()) return;
+	for (FGMASUnconfirmedActivation& Entry : BoundQueueV2.UnconfirmedActivations)
+	{
+		if (Entry.OperationID == SourceOperationID && !Entry.bClassified && Entry.AbilityID == 0)
+		{
+			Entry.AbilityID = AbilityID;
+			Entry.OriginMoveTime = ActionTimer;
+			Entry.Timeout = (*Instance)->GetServerConfirmTimeout();
+		}
+	}
+}
+
+void UGMC_AbilitySystemComponent::ClassifyUnconfirmedActivations(const bool bIsCombinedClientMove)
+{
+	TArray<FGMASUnconfirmedActivation>& List = BoundQueueV2.UnconfirmedActivations;
+	if (List.IsEmpty()) return;
+	// One turn per new move, not per frame: a combined move keeps its LAST frame's copy (AlwaysCombineOverwrite), so a
+	// per-frame turn would hand the same entry every sent move whenever frames per move is a multiple of the list size.
+	if (!bIsCombinedClientMove) ++BoundQueueV2.ResendCursor;
+
+	// Runs at the end of the live local move's ancillary tick (GMC never runs it on replay), so an entry is classified at
+	// the end of its origin move's own ticks: a correction replay cannot end an instance before it is classified.
+	// A move GMC discarded (reliable buffer full, inconsistent stamp: GMCReplicationComponent.cpp:968-978, :1045) ran live
+	// but never enters the move history or reaches the server; its activation is not re-sent, as before (Review-G M1).
+	// A pawn without client prediction keeps its moves in NonPredictedMoves, not MoveHistory: it never re-sends, as before.
+	const int32 HistoryNum = GMCMovementComponent->GetCurrentMoveHistoryNum();
+	const bool bMoveKept = HistoryNum > 0 && GMCMovementComponent->AccessMoveHistory(HistoryNum - 1).MetaData.Timestamp == ActionTimer;
+	for (int32 Index = BoundQueueV2.UnconfirmedActivations.Num() - 1; Index >= 0; --Index)
+	{
+		FGMASUnconfirmedActivation& Entry = BoundQueueV2.UnconfirmedActivations[Index];
+		if (Entry.bClassified) continue;
+		Entry.bClassified = true;
+		if (Entry.AbilityID == 0 || !bMoveKept)
+		{
+			UE_CLOG(Entry.AbilityID != 0, LogGMCAbilitySystem, Verbose,
+				TEXT("[Resend] op=%d not re-sent: its move was discarded by GMC (move_ts=%.4f)"), Entry.OperationID, ActionTimer);
+			BoundQueueV2.UnconfirmedActivations.RemoveAt(Index);   // refused here: re-sending it would make a server-only instance
+			continue;
+		}
+		UGMCAbility* const* Instance = ActiveAbilities.Find(Entry.AbilityID);
+		Entry.bOneShot = !(Instance && *Instance && (*Instance)->AbilityState != EAbilityState::Ended);
+	}
+}
+
+void UGMC_AbilitySystemComponent::UpdateActivationResend()
+{
+	if (BoundQueueV2.ResendOperationData.GetScriptStruct() != FGMASBoundQueueV2OperationBaseData::StaticStruct())
+	{
+		BoundQueueV2.ResendOperationData = FInstancedStruct::Make<FGMASBoundQueueV2OperationBaseData>();
+	}
+	TArray<FGMASUnconfirmedActivation>& List = BoundQueueV2.UnconfirmedActivations;
+	if (List.IsEmpty()) return;
+
+	// The timestamp this move will carry (GMC stamps a new local move with GetTime() just before this call), not ActionTimer,
+	// which is still the previous move's: after a client stall the next move's stamp can be far later.
+	const double ThisMove = GMCMovementComponent->GetTime();
+	List.RemoveAll([this, ThisMove](const FGMASUnconfirmedActivation& Entry)
+	{
+		if (!Entry.bClassified) return false;
+		// Move time: the cut's own bound, capped so the server's memory of first arrivals always outlasts the copies.
+		if (ThisMove > Entry.OriginMoveTime + FMath::Min<double>(Entry.Timeout, FGMASBoundQueueV2::ResendWindowSeconds)) return true;
+		if (Entry.bOneShot) return false;   // ended by its own logic in one tick, on the server too: kept until confirmed
+		UGMCAbility* const* Instance = ActiveAbilities.Find(Entry.AbilityID);
+		return !(Instance && *Instance && (*Instance)->AbilityState != EAbilityState::Ended && !(*Instance)->IsServerConfirmed());
+	});
+
+	int32 Ready = 0;
+	for (const FGMASUnconfirmedActivation& Entry : List) Ready += Entry.bClassified ? 1 : 0;   // never on the original's own move
+	if (Ready == 0) return;
+	int32 Pick = static_cast<int32>(BoundQueueV2.ResendCursor % static_cast<uint32>(Ready));   // several pending take turns, one per new move (ClassifyUnconfirmedActivations)
+	for (const FGMASUnconfirmedActivation& Entry : List)
+	{
+		if (Entry.bClassified && Pick-- == 0)
+		{
+			BoundQueueV2.ResendOperationData = Entry.Payload;
+			return;
+		}
+	}
+}
+
+void UGMC_AbilitySystemComponent::ServerProcessClientMoveOperations(const FGMC_PawnState& OutputState, const bool bFromMovementTick)
+{
+	const double MoveTime = GMCMovementComponent->SV_GetLastClientData().MetaData.Timestamp;
+	const AController* Controller = GMCMovementComponent->GetPawnOwner() ? GMCMovementComponent->GetPawnOwner()->GetController() : nullptr;
+	const auto ProcessSlot = [&](const FInstancedStruct& Operation, const bool bViaResend)
+	{
+		const bool bActivation = Operation.GetScriptStruct() == FGMASBoundQueueV2AbilityActivationOperation::StaticStruct();
+		const int32 OperationID = bActivation ? Operation.Get<FGMASBoundQueueV2AbilityActivationOperation>().OperationID : 0;
+		if (!bActivation || OperationID >= 0)
+		{
+			if (!bViaResend) ServerProcessOperation(Operation, bFromMovementTick);   // everything else: as before, main slot only
+			return;
+		}
+		bool bFirstSight = false;
+		if (!FGMASBoundQueueV2::ShouldProcessClientActivation(BoundQueueV2.SeenClientActivations, Controller, OperationID, MoveTime, bViaResend, bFirstSight))
+		{
+			++BoundQueueV2.DuplicateActivationsDropped;
+			return;
+		}
+		if (bFirstSight && bViaResend)
+		{
+			++BoundQueueV2.ResentActivationsAccepted;
+			UE_LOG(LogGMCAbilitySystem, Verbose, TEXT("[Resend] op=%d first reached the server as a copy, move_ts=%.4f"), OperationID, MoveTime);
+		}
+		ServerProcessOperation(Operation, bFromMovementTick);
+	};
+
+	ProcessSlot(GMCMovementComponent->GetBoundInstancedStruct(BoundQueueV2.BI_OperationData, OutputState), false);
+	if (BoundQueueV2.BI_ResendOperationData >= 0 && OutputState.InstancedStruct.Num() > BoundQueueV2.BI_ResendOperationData)
+	{
+		ProcessSlot(GMCMovementComponent->GetBoundInstancedStruct(BoundQueueV2.BI_ResendOperationData, OutputState), true);
+	}
+}
 
 void UGMC_AbilitySystemComponent::ApplyStartingEffects(bool bForce) {
 	if (!HasAuthority() || StartingEffects.Num() == 0 || (!bForce && bStartingEffectsApplied))
